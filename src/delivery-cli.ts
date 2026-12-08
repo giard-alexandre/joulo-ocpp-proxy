@@ -39,7 +39,8 @@ export function runDeliveryCommand(args: string[], output: (text: string) => voi
         action: row.action,
         state: row.state,
         primaryTx: row.primaryTx,
-        error: row.error,
+        error: row.state === "rejected" ? "Backend rejected the report" :
+          row.state === "registration_deferred" ? "Registration pending" : row.error,
         operatorNote: row.operatorNote,
       })), null, 2));
       return 0;

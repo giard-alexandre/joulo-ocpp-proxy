@@ -63,7 +63,7 @@ function acknowledge(store: OutboxStore, scope: string, entry: Delivery, payload
 
 function acceptStart(store: OutboxStore, scope: string, id = "start", primary = 111, secondary = 222) {
   const entry = enqueue(store, scope, id, "StartTransaction", { connectorId: 1, meterStart: 0, timestamp: `2026-01-01T00:00:${id === "start" ? "00" : "10"}Z` });
-  store.capturePrimary(scope, message(JSON.stringify([3, id, { transactionId: primary, idTagInfo: { status: "Accepted" } }])));
+  store.capturePrimary(scope, message(JSON.stringify([3, id, { transactionId: primary, idTagInfo: { status: "Accepted" } }])), message(entry.raw));
   prepare(store, entry);
   acknowledge(store, scope, entry, { transactionId: secondary, idTagInfo: { status: "Accepted" } });
 }
@@ -90,7 +90,7 @@ describe("durable secondary outbox", () => {
     let store = open();
     const scope = store.register(target);
     const start = enqueue(store, scope, "start", "StartTransaction", { connectorId: 1, meterStart: 0 });
-    store.capturePrimary(scope, message('[3,"start",{"transactionId":111,"idTagInfo":{"status":"Accepted"}}]'));
+    store.capturePrimary(scope, message('[3,"start",{"transactionId":111,"idTagInfo":{"status":"Accepted"}}]'), message(start.raw));
     prepare(store, start);
     enqueue(store, scope, "meter", "MeterValues", { transactionId: 111 });
     close(store);
@@ -160,7 +160,7 @@ describe("durable secondary outbox", () => {
     const store = open();
     const scope = store.register(target);
     const start = enqueue(store, scope, "start", "StartTransaction", { connectorId: 1 });
-    store.capturePrimary(scope, message('[3,"start",{"transactionId":111,"idTagInfo":{"status":"Accepted"}}]'));
+    store.capturePrimary(scope, message('[3,"start",{"transactionId":111,"idTagInfo":{"status":"Accepted"}}]'), message(start.raw));
     prepare(store, start);
     acknowledge(store, scope, start, { transactionId: 222, idTagInfo: { status: "Invalid" } });
     expect(store.head(scope)?.state).toBe("rejected");
@@ -183,7 +183,7 @@ describe("durable secondary outbox", () => {
     let store = open();
     const scope = store.register(target);
     const start = enqueue(store, scope, "start", "StartTransaction", { connectorId: 1 });
-    store.capturePrimary(scope, message('[3,"start",{"transactionId":111,"idTagInfo":{"status":"Accepted"}}]'));
+    store.capturePrimary(scope, message('[3,"start",{"transactionId":111,"idTagInfo":{"status":"Accepted"}}]'), message(start.raw));
     prepare(store, start);
     store.timeout(start.id);
     store.resolve(start.id, "received", "Backend operator confirmed transaction 222", "222");
@@ -199,7 +199,7 @@ describe("durable secondary outbox", () => {
     const store = open();
     const scope = store.register(target);
     const start = enqueue(store, scope, "start", "StartTransaction", { connectorId: 1 });
-    store.capturePrimary(scope, message('[3,"start",{"transactionId":111,"idTagInfo":{"status":"Accepted"}}]'));
+    store.capturePrimary(scope, message('[3,"start",{"transactionId":111,"idTagInfo":{"status":"Accepted"}}]'), message(start.raw));
     prepare(store, start);
     store.timeout(start.id);
     for (const id of [undefined, "", "NaN", "1e3", "Infinity", "9007199254740993"]) {
@@ -228,7 +228,7 @@ describe("durable secondary outbox", () => {
     const store = open();
     const scope = store.register(target);
     const start = enqueue(store, scope, "start", "StartTransaction", { connectorId: 1 });
-    store.capturePrimary(scope, message('[3,"start",{"transactionId":111,"idTagInfo":{"status":"Accepted"}}]'));
+    store.capturePrimary(scope, message('[3,"start",{"transactionId":111,"idTagInfo":{"status":"Accepted"}}]'), message(start.raw));
     prepare(store, start);
     store.timeout(start.id);
     enqueue(store, scope, "meter", "MeterValues", { transactionId: 111 });
@@ -296,7 +296,8 @@ describe("durable secondary outbox", () => {
     store = open();
     expect(store.head(scope)?.state).toBe("blocked");
     expect(store.canSend(start)).toBe(false);
-    store.capturePrimary(scope, message('[3,"start",{"transactionId":111,"idTagInfo":{"status":"Accepted"}}]'));
+    store.enqueue(scope, message(start.raw), start.raw);
+    store.capturePrimary(scope, message('[3,"start",{"transactionId":111,"idTagInfo":{"status":"Accepted"}}]'), message(start.raw));
     expect(store.head(scope)?.state).toBe("queued");
     expect(store.canSend(start)).toBe(true);
   });
@@ -325,9 +326,58 @@ describe("durable secondary outbox", () => {
     if (!start) throw new Error("Expected start event");
     prepare(store, start);
     acknowledge(store, scope, start);
-    store.enqueue(scope, message(raw), raw);
+    const retransmission = '[2,"new-rpc-id","TransactionEvent",{"transactionInfo":{"transactionId":"EV-1"},"seqNo":0,"eventType":"Started"}]';
+    store.enqueue(scope, message(retransmission), retransmission);
     expect(store.head(scope)).toBeUndefined();
     expect(store.inspect().map(row => row.state)).toEqual(["delivered"]);
+  });
+
+  it("abandons only the indicated OCPP 2 transaction, across a restart", () => {
+    let store = open();
+    const scope = store.register({ ...target, protocol: "ocpp2.0.1" });
+    const event = (id: string, tx: string, type: string, seq: number) => enqueue(store, scope, id, "TransactionEvent",
+      { transactionInfo: { transactionId: tx }, eventType: type, seqNo: seq });
+    const start = event("start", "A", "Started", 0);
+    prepare(store, start);
+    store.timeout(start.id);
+    event("meter", "A", "Updated", 1);
+    event("other", "B", "Started", 0);
+    store.discard(start.id, "Abandon A only");
+    close(store);
+    store = open();
+    event("stop", "A", "Ended", 2);
+    expect(store.inspect().map(row => [row.messageId, row.state])).toEqual([
+      ["start", "discarded"], ["meter", "discarded"], ["other", "queued"], ["stop", "discarded"],
+    ]);
+  });
+
+  it("binds only the evidenced orphan, never other reports bearing the same primary number", () => {
+    const store = open();
+    const scope = store.register(target);
+    const orphan = enqueue(store, scope, "old-meter", "MeterValues", { transactionId: 111 });
+    store.block(orphan.id, "Missing mapping");
+    enqueue(store, scope, "unverified", "MeterValues", { transactionId: 111 });
+    acceptStart(store, scope, "new-session", 111, 333);
+    store.bind(orphan.id, "111", "222", "Old receipt only");
+    const later = enqueue(store, scope, "current-meter", "MeterValues", { transactionId: 111 });
+    expect(store.mappedTransaction(later)).toBe("333");
+    expect(store.inspect().filter(row => row.messageId !== "current-meter").map(row => store.mappedTransaction(row))).toEqual(["222", null]);
+  });
+
+  it.each(["CALLERROR", "negative result"])("keeps private %s details in export but not list", kind => {
+    const store = open();
+    const scope = store.register(target);
+    const entry = enqueue(store, scope, "transfer", "DataTransfer");
+    prepare(store, entry);
+    const payload = { status: "Rejected", privateVendorData: "private-receipt-value" };
+    const reply = kind === "CALLERROR" ? [4, entry.relayId, "GenericError", "private-description", payload] : [3, entry.relayId, payload];
+    store.acknowledge(scope, message(JSON.stringify(reply)));
+    close(store);
+    const output: string[] = [];
+    for (const cmd of ["list", "export"]) runDeliveryCommand([cmd, "--db", path], text => output.push(text));
+    expect(output[0]).toContain("Backend rejected the report");
+    expect(output[0]).not.toContain("private-");
+    expect(output[1]).toContain("private-receipt-value");
   });
 
   it("does not create an apparently healthy empty journal for a mistyped CLI path", () => {
@@ -340,7 +390,6 @@ describe("durable secondary outbox", () => {
   });
 
   it.each([
-    { action: "BootNotification", response: { status: "Pending" } },
     { action: "Authorize", response: { idTagInfo: { status: "Invalid" } } },
     { action: "DataTransfer", response: { status: "UnknownVendorId" } },
     { action: "TransactionEvent", response: { idTokenInfo: { status: "Blocked" } } },

@@ -204,6 +204,8 @@ Rejected critical reports are retained too. Other unanswered messages are retrie
 after two minutes and retained as unconfirmed after a second timeout, allowing
 later reports to proceed. No transaction ID is borrowed from the primary when
 the secondary's ID is unknown. Only the primary may control the charger.
+A mirror that answers a boot with `Pending` is retried after its registration
+interval. Queued charging reports wait for registration; primary control continues.
 
 Check `http://<home-assistant-ip>:<proxy-port>/health` for reporting health. HTTP
 503 means a storage fault, unresolved report or queue older than two minutes.

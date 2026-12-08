@@ -190,6 +190,46 @@ describe("ChargerConnection delivery", () => {
     expect(f.store.health().status).toBe("degraded");
   });
 
+  it("requires a real outstanding start on the current primary socket to recover a lost result", () => {
+    const first = fixture();
+    const payload = { connectorId: 1, meterStart: 42, timestamp: "2026-01-01T00:00:00Z" };
+    send(first, "1", "StartTransaction", payload);
+    first.connection.teardown();
+    const next = fixture({ store: first.store });
+    send(next, "1", "Heartbeat");
+    answer(next.primary, { currentTime: "2026-01-01T00:01:00Z" });
+    expect(next.store.inspect()[0].state).toBe("blocked");
+    expect(next.secondary.sent).toEqual([]);
+    send(next, "1", "StartTransaction", payload);
+    answer(next.primary, { transactionId: 111, idTagInfo: { status: "Accepted" } });
+    expect(callAt(next.secondary)[2]).toBe("StartTransaction");
+    answer(next.secondary, { transactionId: 222, idTagInfo: { status: "Accepted" } });
+    send(next, "fresh-id", "StartTransaction", payload);
+    answer(next.primary, { transactionId: 111, idTagInfo: { status: "Accepted" } });
+    expect(next.store.inspect().find(row => row.messageId === "fresh-id")).toMatchObject({ state: "blocked", primaryTx: "111" });
+    expect(next.secondary.sent.map(raw => JSON.parse(raw) as Call).filter(frame => frame[2] === "StartTransaction")).toHaveLength(1);
+  });
+
+  it.each([true, false])("retries pending registration after its deadline and resumes reports (queued boot: %s)", queuedBoot => {
+    const f = fixture();
+    send(f, "boot", "BootNotification", { chargePointModel: "first" });
+    send(f, "meter", "MeterValues");
+    if (queuedBoot) send(f, "reboot", "BootNotification", { chargePointModel: "second" });
+    answer(f.secondary, { status: "Pending", interval: 30 });
+    expect(f.store.health().status).toBe("degraded");
+    f.connection.teardown();
+    const next = fixture({ store: f.store });
+    vi.advanceTimersByTime(29_999);
+    expect(next.secondary.sent).toEqual([]);
+    vi.advanceTimersByTime(1);
+    expect(callAt(next.secondary).slice(2)).toEqual(["BootNotification", { chargePointModel: queuedBoot ? "second" : "first" }]);
+    expect(callAt(next.secondary)[1]).not.toBe(callAt(f.secondary)[1]);
+    answer(next.secondary, { status: "Accepted" });
+    expect(callAt(next.secondary)[2]).toBe("MeterValues");
+    answer(next.secondary);
+    expect(next.store.health()).toMatchObject({ status: "ok", counts: { registration_deferred: 1 } });
+  });
+
   it("requires the primary to accept a start before opening a secondary transaction", () => {
     const f = fixture();
     send(f, "start", "StartTransaction", { connectorId: 1, meterStart: 0 });

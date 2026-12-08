@@ -128,6 +128,7 @@ export class ChargerConnection {
   private primary: WebSocket | null = null;
   private secondaries: SecondaryState[] = [];
   private alive = true;
+  private readonly primaryStarts = new Map<string, ParsedMessage>();
 
   /** Keeps secondary CALLs from overlapping the primary's on the charger. */
   private readonly chargerCalls: ChargerCallGate<SecondaryState>;
@@ -214,6 +215,10 @@ export class ChargerConnection {
 
       if (this.primary?.readyState === WebSocket.OPEN) {
         this.primary.send(raw);
+        if (msg?.type === OCPP_MSG_CALL) {
+          if (msg.action === "StartTransaction") this.primaryStarts.set(msg.id, msg);
+          else this.primaryStarts.delete(msg.id);
+        }
       }
 
       // Withhold responses only: a secondary never sent the request, so the
@@ -327,8 +332,12 @@ export class ChargerConnection {
   }
 
   private capturePrimaryResponse(msg: ParsedMessage): void {
+    if (msg.type !== OCPP_MSG_CALLRESULT && msg.type !== OCPP_MSG_CALLERROR) return;
+    const start = this.primaryStarts.get(msg.id);
+    if (!start) return;
+    this.primaryStarts.delete(msg.id);
     for (const state of this.secondaries) {
-      this.withJournal(() => { this.store.capturePrimary(state.scope, msg); });
+      this.withJournal(() => { this.store.capturePrimary(state.scope, msg, start); });
       this.drainOutbox(state);
     }
   }
@@ -521,6 +530,14 @@ export class ChargerConnection {
       while (this.alive && state.ws?.readyState === WebSocket.OPEN) {
         const entry = this.store.head(state.scope);
         if (entry?.state !== "queued" || !this.store.canSend(entry)) return;
+        const delay = (entry.notBefore ?? 0) - Date.now();
+        if (delay > 0) {
+          state.ackTimer ??= setTimeout(() => {
+            state.ackTimer = null;
+            this.drainOutbox(state);
+          }, Math.min(delay, 2_147_483_647));
+          return;
+        }
         const msg = decodeOcppFrame(entry.raw);
         const frame = entry.wire ?? (msg === null ? entry.raw : this.rewriteForSecondary(state, msg, entry));
         if (frame === null) {

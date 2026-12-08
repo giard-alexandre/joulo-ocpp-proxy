@@ -72,6 +72,14 @@ secondary identity; incoming HTTP authorization headers are not stored.
   `TransactionEvent` with `eventType: Started`, whose outcome is unknown is
   retained as `uncertain`. Disconnects, crashes and a 120-second ack timeout do
   not cause another start. Reconcile it with the backend before proceeding.
+  OCPP 2 retries with a new RPC ID are recognized by station transaction ID and
+  sequence number. In 1.6, a different request with the same connector,
+  timestamp and opening meter reading is held for review, not guessed to be a
+  new session. Only a reply to an outstanding start on the current primary
+  connection can supply its primary ID.
+- **Pending registration.** A mirror returning `BootNotification: Pending`
+  gets a new boot attempt after its interval (60 seconds if absent or invalid).
+  Other reports wait; no charger reboot or manual reconciliation is required.
 - **Failures remain inspectable.** `CALLERROR` and known negative responses are
   retained as `rejected`, not successful delivery. Critical boot/transaction
   failures block that secondary's queue. Other unanswered reports are retried
@@ -363,7 +371,8 @@ node dist/delivery-cli.js resolve --db ./data/state.sqlite --id 42 \
 
 For a missing primary response, also supply the confirmed
 `--primary-transaction-id`. `bind` attaches confirmed primary/secondary IDs to a
-blocked orphan meter/stop report. `discard --id ... --note ...` is an explicit
+single blocked orphan meter/stop report, not other reports with a reused ID.
+`discard --id ... --note ...` is an explicit
 decision to abandon a report; discarding a start also discards that session's
 dependent reports, without sending another backend's IDs. It does not stop the
 charger, reverse an accepted backend transaction, or erase the evidence.

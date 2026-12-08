@@ -52,6 +52,10 @@ const CRITICAL_ACTIONS: Partial<Record<string, true>> = {
   TransactionEvent: true,
 };
 const RECEIPT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+// JSON paths address the persisted OCPP-J CALL array, not the RPC envelope ID.
+const EVENT_TX = "json_extract(raw,'$[3].transactionInfo.transactionId')";
+const EVENT_SEQ = "json_extract(raw,'$[3].seqNo')";
+const ACTIVE = "(state IN ('queued','inflight','blocked','uncertain') OR (state='rejected' AND critical=1))";
 
 export function defaultOutboxPath(): string {
   const legacy = process.env.STATE_FILE ?? "/data/state.json";
@@ -101,6 +105,14 @@ export class OutboxStore {
           WHERE state IN ('queued','inflight','blocked','uncertain') OR (state='rejected' AND critical=1);
         CREATE INDEX IF NOT EXISTS frames_transaction ON frames(transaction_key);
         CREATE INDEX IF NOT EXISTS frames_start_retry ON frames(scope,fingerprint) WHERE unsafe=1;
+        CREATE INDEX IF NOT EXISTS frames_event_session ON frames(scope,${EVENT_TX},${EVENT_SEQ})
+          WHERE action='TransactionEvent';
+        CREATE TABLE IF NOT EXISTS registration (
+          scope TEXT PRIMARY KEY, retry_id INTEGER NOT NULL, retry_at INTEGER NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS start_signatures (
+          scope TEXT NOT NULL, signature TEXT NOT NULL, PRIMARY KEY(scope,signature)
+        ) STRICT;
         CREATE TABLE IF NOT EXISTS legacy_bindings (
           legacy_key TEXT NOT NULL, primary_tx TEXT NOT NULL, secondary_tx TEXT NOT NULL,
           scope TEXT, PRIMARY KEY(legacy_key,primary_tx)
@@ -194,9 +206,18 @@ export class OutboxStore {
     const unsafe = msg?.action === "StartTransaction" || (msg?.action === "TransactionEvent" && payload?.eventType === "Started");
     const fingerprint = unsafe ? createHash("sha256").update(raw).digest("hex") : "";
     this.atomic(() => {
-      if (unsafe && msg.action === "TransactionEvent" &&
-          this.one("SELECT id FROM frames WHERE scope=? AND fingerprint=? AND unsafe=1", scope, fingerprint)) return;
+      const eventTx = msg?.action === "TransactionEvent" ? objectPayload(payload?.transactionInfo)?.transactionId : null;
+      let eventDiscarded = false;
+      if (typeof eventTx === "string") {
+        if (unsafe && typeof payload?.seqNo === "number" && this.one(`SELECT 1 FROM frames WHERE scope=?
+          AND action='TransactionEvent' AND ${EVENT_TX}=? AND ${EVENT_SEQ}=? AND unsafe=1`, scope, eventTx, payload.seqNo)) return;
+        eventDiscarded = Boolean(this.one(`SELECT 1 FROM frames WHERE scope=? AND action='TransactionEvent'
+          AND ${EVENT_TX}=? AND unsafe=1 AND state='discarded'`, scope, eventTx));
+      }
+      if (unsafe && msg.action === "TransactionEvent" && this.one(
+        "SELECT 1 FROM frames WHERE scope=? AND fingerprint=? AND unsafe=1", scope, fingerprint)) return;
       let transactionKey: number | null = null;
+      let ambiguous = false;
       if (msg?.action === "StartTransaction") {
         this.run("INSERT OR IGNORE INTO transactions(scope,fingerprint,start_message_id) VALUES(?,?,?)", scope, fingerprint, msg.id);
         const transaction = this.requiredTransaction("SELECT * FROM transactions WHERE scope=? AND fingerprint=?", scope, fingerprint);
@@ -205,21 +226,27 @@ export class OutboxStore {
         if (transaction.secondary_tx !== null || transaction.discarded) return;
         if (this.one("SELECT id FROM frames WHERE transaction_key=? AND action='StartTransaction'", transaction.id)) return;
         transactionKey = transaction.id;
+        // 1.6 has no station-issued transaction ID. A different wire request
+        // describing the same physical start is evidence to investigate, not
+        // permission to either open a second transaction or silently drop it.
+        const signature = JSON.stringify([payload?.connectorId, payload?.timestamp, payload?.meterStart]);
+        ambiguous = this.run("INSERT OR IGNORE INTO start_signatures VALUES(?,?)", scope, signature).changes === 0;
       } else if (primaryTx !== null && (msg?.action === "MeterValues" || msg?.action === "StopTransaction")) {
-        const transaction = this.one("SELECT * FROM transactions WHERE scope=? AND primary_tx=? ORDER BY id DESC LIMIT 1", scope, primaryTx) as Transaction | undefined;
+        const transaction = this.one("SELECT * FROM transactions WHERE scope=? AND primary_tx=? AND primary_status='accepted' ORDER BY id DESC LIMIT 1", scope, primaryTx) as Transaction | undefined;
         transactionKey = transaction?.id ?? null;
       }
-      const discarded = transactionKey === null ? false : Boolean(this.transaction(transactionKey).discarded);
-      this.run(`INSERT INTO frames(scope,fingerprint,message_id,relay_id,action,raw,transaction_key,primary_tx,critical,unsafe,created_at,state)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, scope, fingerprint, msg?.id ?? null, randomUUID(), msg?.action ?? null, raw, transactionKey, primaryTx,
-        Number(CRITICAL_ACTIONS[msg?.action ?? ""] === true), Number(unsafe), Date.now(), discarded ? "discarded" : "queued");
+      const discarded = eventDiscarded || (transactionKey !== null && Boolean(this.transaction(transactionKey).discarded));
+      this.run(`INSERT INTO frames(scope,fingerprint,message_id,relay_id,action,raw,transaction_key,primary_tx,critical,unsafe,created_at,state,error)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, scope, fingerprint, msg?.id ?? null, randomUUID(), msg?.action ?? null, raw, transactionKey, primaryTx,
+        Number(CRITICAL_ACTIONS[msg?.action ?? ""] === true), Number(unsafe), Date.now(), discarded ? "discarded" : ambiguous ? "blocked" : "queued",
+        ambiguous ? "Possible retry of an earlier physical start; confirm with both backends" : null);
     });
   }
 
-  capturePrimary(scope: string, reply: ParsedMessage): void {
-    if (reply.type !== 3 && reply.type !== 4) return;
-    const transaction = this.one(`SELECT * FROM transactions WHERE scope=? AND start_message_id=?
-      AND primary_status='pending' ORDER BY id DESC LIMIT 1`, scope, reply.id) as Transaction | undefined;
+  capturePrimary(scope: string, reply: ParsedMessage, start: ParsedMessage): void {
+    if ((reply.type !== 3 && reply.type !== 4) || start.action !== "StartTransaction" || reply.id !== start.id) return;
+    const transaction = this.one(`SELECT * FROM transactions WHERE scope=? AND fingerprint=?
+      AND primary_status='pending'`, scope, createHash("sha256").update(start.raw).digest("hex")) as Transaction | undefined;
     if (!transaction) return;
     const payload = objectPayload(reply.payload);
     const primaryTx = transactionId(payload?.transactionId);
@@ -249,10 +276,12 @@ export class OutboxStore {
     return entry.transactionKey === null ? null : this.transaction(entry.transactionKey).secondary_tx;
   }
 
-  head(scope: string): Delivery | undefined {
-    const entry = this.one(`SELECT ${DELIVERY_COLUMNS} FROM frames WHERE scope=? AND
-      (state IN ('queued','inflight','blocked','uncertain') OR (state='rejected' AND critical=1)) ORDER BY id LIMIT 1`, scope) as Delivery | undefined;
-    return entry;
+  head(scope: string): (Delivery & { notBefore?: number }) | undefined {
+    const gate = this.one("SELECT retry_id,retry_at FROM registration WHERE scope=?", scope) as { retry_id: number; retry_at: number } | undefined;
+    if (gate) {
+      return this.one(`SELECT ${DELIVERY_COLUMNS}, ? AS notBefore FROM frames WHERE id=?`, gate.retry_at, gate.retry_id) as Delivery & { notBefore: number };
+    }
+    return this.one(`SELECT ${DELIVERY_COLUMNS} FROM frames WHERE scope=? AND ${ACTIVE} ORDER BY id LIMIT 1`, scope) as Delivery | undefined;
   }
 
   prepare(id: number, wire: string): void {
@@ -298,6 +327,17 @@ export class OutboxStore {
     const eventAccepted = entry.action !== "TransactionEvent" || tokenInfo === null || tokenInfo.status === "Accepted";
     const transferAccepted = entry.action !== "DataTransfer" || payload?.status === "Accepted";
     const authorizationAccepted = entry.action !== "Authorize" || (objectPayload(payload?.idTagInfo) ?? tokenInfo)?.status === "Accepted";
+    if (reply.type === 3 && entry.action === "BootNotification" && payload?.status === "Pending") {
+      const seconds = typeof payload.interval === "number" && Number.isSafeInteger(payload.interval) && payload.interval > 0 ? payload.interval : 60;
+      this.atomic(() => {
+        this.run("UPDATE frames SET state='registration_deferred',sent_at=NULL,error=? WHERE id=?", reply.raw, entry.id);
+        const next = this.one("SELECT id FROM frames WHERE scope=? AND action='BootNotification' AND state='queued' ORDER BY id LIMIT 1", scope) as { id: number } | undefined;
+        const retry = next?.id ?? this.run(`INSERT INTO frames(scope,fingerprint,message_id,relay_id,action,raw,critical,unsafe,created_at)
+          SELECT scope,fingerprint,message_id,?,action,raw,critical,unsafe,? FROM frames WHERE id=?`, randomUUID(), Date.now(), entry.id).lastInsertRowid;
+        this.run("INSERT OR REPLACE INTO registration VALUES(?,?,?)", scope, retry, Date.now() + seconds * 1000);
+      });
+      return entry.id;
+    }
     if (reply.type === 4 || !startAccepted || !bootAccepted || !eventAccepted || !transferAccepted || !authorizationAccepted) {
       this.run("UPDATE frames SET state='rejected',sent_at=NULL,error=? WHERE id=?", `Backend rejected ${entry.action ?? "frame"}: ${reply.raw}`, entry.id);
     } else {
@@ -308,6 +348,7 @@ export class OutboxStore {
 
   private accept(entry: Delivery, secondaryTx: string | null, note?: string, primaryTx?: string): void {
     this.atomic(() => {
+      if (entry.action === "BootNotification") this.run("DELETE FROM registration WHERE scope=? AND retry_id=?", entry.scope, entry.id);
       if (primaryTx !== undefined && entry.transactionKey !== null) {
         this.run("UPDATE transactions SET primary_tx=?,primary_status='accepted' WHERE id=?", primaryTx, entry.transactionKey);
       }
@@ -365,8 +406,13 @@ export class OutboxStore {
         // belonging to another backend. Retain the whole session as discarded.
         this.run("UPDATE transactions SET discarded=1 WHERE id=?", entry.transactionKey);
         this.run("UPDATE frames SET state='discarded',sent_at=NULL,error=NULL,operator_note=? WHERE transaction_key=?", note, entry.transactionKey);
+      } else if (entry.action === "TransactionEvent" && entry.unsafe) {
+        this.run(`UPDATE frames SET state='discarded',sent_at=NULL,error=NULL,operator_note=? WHERE id=?
+          OR (scope=? AND action='TransactionEvent' AND ${EVENT_TX}=(SELECT ${EVENT_TX} FROM frames WHERE id=?)
+          AND (${ACTIVE} OR state='unconfirmed'))`, note, id, entry.scope, id);
       } else {
         this.run("UPDATE frames SET state='discarded',sent_at=NULL,error=NULL,operator_note=? WHERE id=?", note, id);
+        if (entry.action === "BootNotification") this.run("DELETE FROM registration WHERE scope=? AND retry_id=?", entry.scope, id);
       }
     });
   }
@@ -381,11 +427,11 @@ export class OutboxStore {
       throw new Error("Valid transaction IDs and a reconciliation note are required");
     }
     this.atomic(() => {
-      this.run(`INSERT INTO transactions(scope,fingerprint,primary_tx,secondary_tx,primary_status)
-        VALUES(?,?,?,?,'accepted')`, entry.scope, `manual:${randomUUID()}`, primaryTx, String(Number(secondaryTx)));
-      const transaction = this.requiredTransaction("SELECT * FROM transactions WHERE scope=? AND primary_tx=? ORDER BY id DESC LIMIT 1", entry.scope, primaryTx);
-      this.run(`UPDATE frames SET transaction_key=?,state=CASE WHEN state='blocked' THEN 'queued' ELSE state END,
-        operator_note=? WHERE scope=? AND primary_tx=? AND transaction_key IS NULL`, transaction.id, note, entry.scope, primaryTx);
+      // Evidence supplied for one orphan is not evidence for other frames,
+      // even when a primary recycles the same transaction number.
+      const binding = this.run(`INSERT INTO transactions(scope,fingerprint,secondary_tx,primary_status,closed_at)
+        VALUES(?,?,?,'manual',?)`, entry.scope, `manual:${randomUUID()}`, String(Number(secondaryTx)), Date.now());
+      this.run("UPDATE frames SET transaction_key=?,state='queued',operator_note=? WHERE id=?", binding.lastInsertRowid, note, id);
     });
   }
 
@@ -397,16 +443,18 @@ export class OutboxStore {
   health() {
     let counts: Record<string, number> | null = null;
     let oldestPendingSeconds: number | null = null;
+    let awaitingRegistration = false;
     try {
       const grouped = this.all("SELECT state,count(*) AS count FROM frames GROUP BY state") as { state: string; count: number }[];
       counts = Object.fromEntries(grouped.map(row => [row.state, row.count]));
       const oldestRow = this.one("SELECT min(created_at) AS created FROM frames WHERE state IN ('queued','inflight')") as { created: number | null } | undefined;
       const oldest = oldestRow?.created;
       oldestPendingSeconds = oldest == null ? 0 : Math.max(0, Math.floor((Date.now() - oldest) / 1000));
+      awaitingRegistration = Boolean(this.one("SELECT 1 FROM registration LIMIT 1"));
     } catch (error) {
       this.fail(error);
     }
-    const degraded = this.storageError !== null || (oldestPendingSeconds ?? 0) >= 120 ||
+    const degraded = this.storageError !== null || awaitingRegistration || (oldestPendingSeconds ?? 0) >= 120 ||
       ["blocked", "uncertain", "unconfirmed", "rejected"].some(state => (counts?.[state] ?? 0) > 0);
     return { status: degraded ? "degraded" : "ok", counts, oldestPendingSeconds, storageError: this.storageError };
   }

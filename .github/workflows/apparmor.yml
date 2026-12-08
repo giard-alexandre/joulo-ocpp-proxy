@@ -1,0 +1,40 @@
+name: Confined SQLite journal
+on:
+  push:
+    paths: [apparmor.txt, Dockerfile, src/**, .github/workflows/apparmor.yml]
+  pull_request:
+    paths: [apparmor.txt, Dockerfile, src/**, .github/workflows/apparmor.yml]
+permissions:
+  contents: read
+jobs:
+  journal:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t journal-test .
+      - name: Open, write and recover with the add-on policy enforced
+        run: |
+          sudo apparmor_parser -r apparmor.txt
+          docker run --rm -i --user 1000:1000 --security-opt apparmor=joulo_ocpp_proxy \
+            --tmpfs /data:rw,uid=1000,gid=1000,mode=0700 --entrypoint /usr/local/bin/node journal-test - <<'JS'
+          const assert = require('node:assert/strict');
+          const fs = require('node:fs');
+          const { OutboxStore } = require('./dist/outbox');
+          const { decodeOcppFrame } = require('./dist/utils/ocpp');
+          const { startProxy } = require('./dist/proxy');
+          (async () => {
+            assert.match(fs.readFileSync('/proc/self/attr/current', 'utf8'), /joulo_ocpp_proxy \(enforce\)/);
+            assert.throws(() => fs.writeFileSync('/data/unrelated', 'test'), {code: 'EACCES'});
+            const server = startProxy({port: 0, secondaryCsms: [], secondariesByCharger: new Map()});
+            await server.close();
+            let store = new OutboxStore();
+            const scope = store.register({chargerId:'test', primaryUrl:'ws://primary/test', protocol:'ocpp1.6', secondaryUrl:'ws://mirror', mappedChargerId:'test', appendChargePointId:true});
+            const raw = '[2,"one","Heartbeat",{}]';
+            store.enqueue(scope, decodeOcppFrame(raw), raw);
+            assert.throws(() => new OutboxStore(), /locked/);
+            store.close();
+            store = new OutboxStore();
+            assert.equal(store.head(scope).raw, raw);
+            store.close();
+          })().catch(err => { console.error(err); process.exitCode = 1; });
+          JS
